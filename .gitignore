@@ -1,0 +1,22 @@
+# 用户本地配置（含窗口位置等个人数据）
+config.json
+dist/config.json
+dist/config.json.tmp
+*.json.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 构建产物
+build/
+dist/
+*.spec
+
+# 本地备份
+backup/
+.DS_Store
+Thumbs.db
