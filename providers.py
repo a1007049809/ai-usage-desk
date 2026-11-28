@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 
-USER_AGENT = "AI-Usage-Desk/1.0 (Local-Only)"
+USER_AGENT = "AI-Usage-Desk/1.1 (Local-Only)"
 CURSOR_CLIENT_ID = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
 CURSOR_USAGE_URL = (
     "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage"
@@ -338,37 +338,76 @@ def _grok_bot_paths() -> tuple[Path, Path]:
     return root / "sand-secrets.json", root / "Local State"
 
 
-def _load_grok_bot_access() -> tuple[str, str | None, str | None]:
+@dataclass
+class SavedAccount:
+    """本机已保存、可供监视器点选的凭据项（只读，不写回客户端）。"""
+
+    account_id: str
+    provider_id: str
+    label: str
+    email: str = ""
+    is_active: bool = False
+
+
+def _grok_accounts_blob() -> tuple[dict[str, Any], bytes]:
     secrets_path, local_state = _grok_bot_paths()
     if not secrets_path.exists() or not local_state.exists():
         raise FileNotFoundError("未找到 Grok Bot 登录文件，请先登录桌面客户端")
-
     aes_key = _load_chromium_aes_key(local_state)
     secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
     ca_raw = secrets.get("cursor-accounts")
     ca = json.loads(ca_raw) if isinstance(ca_raw, str) else ca_raw
     if not isinstance(ca, dict):
         raise RuntimeError("sand-secrets.json 格式异常")
+    return ca, aes_key
+
+
+def _grok_entry_email(entry: dict[str, Any], aes_key: bytes) -> str | None:
+    prof_b64 = entry.get("cursor-account-profile")
+    if not isinstance(prof_b64, str) or not prof_b64:
+        return None
+    try:
+        prof = json.loads(_aesgcm_decrypt_v10(prof_b64, aes_key).decode("utf-8"))
+        if isinstance(prof, dict):
+            email = prof.get("email")
+            return email if isinstance(email, str) else None
+    except Exception:
+        return None
+    return None
+
+
+def list_grok_accounts() -> list[tuple[str, str | None, bool]]:
+    """返回 [(account_key, email, is_active), ...]。"""
+    ca, aes_key = _grok_accounts_blob()
     active = ca.get("active")
     accounts = ca.get("accounts") if isinstance(ca.get("accounts"), dict) else {}
-    entry = accounts.get(active) if active else None
+    out: list[tuple[str, str | None, bool]] = []
+    for key, entry in accounts.items():
+        if not isinstance(entry, dict):
+            continue
+        if not entry.get("cursor-access-token"):
+            continue
+        email = _grok_entry_email(entry, aes_key)
+        out.append((str(key), email, key == active))
+    # 活动账号排前面
+    out.sort(key=lambda x: (not x[2], (x[1] or x[0]).lower()))
+    return out
+
+
+def _load_grok_bot_access(account_key: str | None = None) -> tuple[str, str | None, str | None]:
+    ca, aes_key = _grok_accounts_blob()
+    active = ca.get("active")
+    accounts = ca.get("accounts") if isinstance(ca.get("accounts"), dict) else {}
+    key = account_key or active
+    entry = accounts.get(key) if key else None
     if not isinstance(entry, dict):
-        raise RuntimeError("未找到 Grok Bot 活动账号")
+        raise RuntimeError("未找到所选 Grok Bot 账号")
 
     access_b64 = entry.get("cursor-access-token")
     if not isinstance(access_b64, str) or not access_b64:
         raise RuntimeError("缺少 access token")
     access = _aesgcm_decrypt_v10(access_b64, aes_key).decode("utf-8")
-
-    email = None
-    prof_b64 = entry.get("cursor-account-profile")
-    if isinstance(prof_b64, str) and prof_b64:
-        try:
-            prof = json.loads(_aesgcm_decrypt_v10(prof_b64, aes_key).decode("utf-8"))
-            if isinstance(prof, dict):
-                email = prof.get("email")
-        except Exception:
-            pass
+    email = _grok_entry_email(entry, aes_key)
 
     refresh_b64 = entry.get("cursor-refresh-token")
     refresh = None
@@ -381,10 +420,62 @@ def _load_grok_bot_access() -> tuple[str, str | None, str | None]:
     return access, email, refresh
 
 
-def fetch_grok_bot() -> ProviderResult:
+def list_saved_accounts() -> list[SavedAccount]:
+    """扫描本机已保存凭据，供菜单点选。"""
+    items: list[SavedAccount] = []
+    try:
+        _access, _refresh, email, plan = _load_cursor_tokens()
+        label = f"Cursor · {email}" if email else "Cursor · 已登录"
+        if plan:
+            label = f"{label}（{plan}）"
+        items.append(
+            SavedAccount(
+                account_id="cursor",
+                provider_id="cursor",
+                label=label,
+                email=email or "",
+                is_active=True,
+            )
+        )
+    except Exception:
+        pass
+
+    try:
+        for key, email, is_active in list_grok_accounts():
+            who = email or key[:10]
+            mark = " · 客户端当前" if is_active else ""
+            items.append(
+                SavedAccount(
+                    account_id=f"grokbot:{key}",
+                    provider_id="grokbot",
+                    label=f"Grok Bot · {who}{mark}",
+                    email=email or "",
+                    is_active=is_active,
+                )
+            )
+    except Exception:
+        pass
+
+    try:
+        _find_antigravity_hub()
+        items.append(
+            SavedAccount(
+                account_id="antigravity",
+                provider_id="antigravity",
+                label="Antigravity · 本机会话",
+                is_active=True,
+            )
+        )
+    except Exception:
+        pass
+
+    return items
+
+
+def fetch_grok_bot(account_key: str | None = None) -> ProviderResult:
     name = "Grok Bot"
     try:
-        access, email, refresh = _load_grok_bot_access()
+        access, email, refresh = _load_grok_bot_access(account_key)
         try:
             usage = _http_json(
                 GROK_BOT_USAGE_URL,
@@ -678,18 +769,33 @@ PROVIDERS = {
 }
 
 
-def fetch_one(provider_id: str) -> ProviderResult:
-    fn = PROVIDERS.get(provider_id)
+def parse_account_id(account_id: str) -> tuple[str, str | None]:
+    """account_id -> (provider_id, grok_account_key|None)。"""
+    if account_id.startswith("grokbot:"):
+        return "grokbot", account_id.split(":", 1)[1]
+    if account_id in PROVIDERS:
+        return account_id, None
+    return account_id, None
+
+
+def fetch_one(provider_id: str, *, account_id: str | None = None) -> ProviderResult:
+    pid = provider_id
+    grok_key: str | None = None
+    if account_id:
+        pid, grok_key = parse_account_id(account_id)
+    fn = PROVIDERS.get(pid)
     if not fn:
         return ProviderResult(
-            provider_id=provider_id,
-            name=provider_id,
+            provider_id=pid,
+            name=pid,
             ok=False,
             status="error",
             summary="未知客户端",
             error="unknown_provider",
             updated_at=_now_str(),
         )
+    if pid == "grokbot":
+        return fetch_grok_bot(grok_key)
     return fn()
 
 

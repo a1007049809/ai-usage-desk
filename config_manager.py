@@ -33,6 +33,7 @@ def default_config() -> dict[str, Any]:
             "window_x": None,
             "window_y": None,
             "last_provider": "cursor",
+            "last_account_id": "cursor",
         }
     }
 

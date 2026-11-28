@@ -14,7 +14,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 from active_client import PROVIDER_LABELS, detect_active_provider
 from config_manager import load_config, save_config
-from providers import ProviderResult, fetch_one
+from providers import ProviderResult, fetch_one, list_saved_accounts, parse_account_id
 
 if sys.platform == "win32":
     try:
@@ -435,36 +435,57 @@ def _colorize_mask(mask: Image.Image, rgb: tuple[int, int, int], alpha_scale: fl
     return Image.merge("RGBA", (r, g, b, a))
 
 
+TextItem = tuple[tuple[float, float], str, ImageFont.ImageFont, tuple[int, int, int]] | tuple[
+    tuple[float, float], str, ImageFont.ImageFont, tuple[int, int, int], str
+]
+
+
+def _text_anchor(item: TextItem) -> str:
+    return item[4] if len(item) >= 5 else "lt"  # type: ignore[misc]
+
+
 def _text_layer_dual(
     size: tuple[int, int],
-    items: list[tuple[tuple[float, float], str, ImageFont.ImageFont, tuple[int, int, int]]],
+    items: list[TextItem],
     shadow_radius: float,
 ) -> Image.Image:
     """黑白墙纸都清晰：软黑影衬白底，主题色实心字衬黑底；锁色去白边。"""
-    # 白底：稍重的软黑影（黑底几乎看不见，不会出现白边）
     shadow = Image.new("RGBA", size, (0, 0, 0, 0))
     sd = ImageDraw.Draw(shadow)
-    for (x, y), content, font, _fill in items:
-        sd.text((x + shadow_radius * 0.2, y + shadow_radius * 0.3), content, font=font, fill=(0, 0, 0, 255))
-        # 四周微偏移加深对比，仍是黑色不是白色
+    for item in items:
+        (x, y), content, font, _fill = item[0], item[1], item[2], item[3]
+        anchor = _text_anchor(item)
+        sd.text(
+            (x + shadow_radius * 0.2, y + shadow_radius * 0.3),
+            content,
+            font=font,
+            fill=(0, 0, 0, 255),
+            anchor=anchor,
+        )
         for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            sd.text((x + dx * 0.35 * shadow_radius, y + dy * 0.35 * shadow_radius), content, font=font, fill=(0, 0, 0, 255))
+            sd.text(
+                (x + dx * 0.35 * shadow_radius, y + dy * 0.35 * shadow_radius),
+                content,
+                font=font,
+                fill=(0, 0, 0, 255),
+                anchor=anchor,
+            )
     if shadow_radius > 0.4:
         shadow = shadow.filter(ImageFilter.GaussianBlur(radius=shadow_radius * 1.05))
         sr, sg, sb, sa = shadow.split()
         sa = sa.point(lambda p: int(p * 0.42))
         shadow = Image.merge("RGBA", (sr, sg, sb, sa))
 
-    # 按颜色分图层画字，并锁死 RGB，杜绝抗锯齿灰/白边
     out = shadow
-    by_color: dict[tuple[int, int, int], list] = {}
+    by_color: dict[tuple[int, int, int], list[TextItem]] = {}
     for item in items:
         by_color.setdefault(item[3], []).append(item)
     for fill, group in by_color.items():
         layer = Image.new("RGBA", size, (0, 0, 0, 0))
         fd = ImageDraw.Draw(layer)
-        for (x, y), content, font, _f in group:
-            fd.text((x, y), content, font=font, fill=(*fill, 255))
+        for item in group:
+            (x, y), content, font, _f = item[0], item[1], item[2], item[3]
+            fd.text((x, y), content, font=font, fill=(*fill, 255), anchor=_text_anchor(item))
         layer = _glow_keep_hue(layer, fill)
         out = Image.alpha_composite(out, layer)
     return out
@@ -555,7 +576,6 @@ def render_magsafe_ring(size: int, used: float, ok: bool, theme: dict[str, str])
     glow = _hex(theme["glow"] if ok and used < 70 else accent_hex)
     track = _mix(accent, (110, 114, 122), 0.52)
     text_c = _mix(_hex(theme.get("label", theme["accent"])), (255, 255, 255), 0.08)
-    muted = _mix(_hex(theme.get("label_muted", theme["muted"])), (255, 255, 255), 0.05)
 
     stroke = max(7.5, size * 0.105) * SCALE
     ring_r = (s - pad * 2) / 2 - stroke / 2
@@ -583,22 +603,15 @@ def render_magsafe_ring(size: int, used: float, ok: bool, theme: dict[str, str])
         hi_m = _arc_donut_mask(s, cx, cy, ring_r, max(2.0, stroke * 0.34), extent)
         base = Image.alpha_composite(base, _colorize_mask(hi_m, hi, 0.78))
 
-    items: list[tuple[tuple[float, float], str, ImageFont.ImageFont, tuple[int, int, int]]] = []
+    items: list[TextItem] = []
     if ok:
         num = f"{used_clamped:.0f}"
-        f_num = _font(int(26 * SCALE), bold=True)
-        f_pct = _font(int(11 * SCALE), bold=True)
-        nb = ImageDraw.Draw(Image.new("RGBA", (8, 8))).textbbox((0, 0), num, font=f_num)
-        nw, nh = nb[2] - nb[0], nb[3] - nb[1]
-        items.append(((cx - nw / 2, cy - nh / 2 - 4 * SCALE), num, f_num, text_c))
-        pb = ImageDraw.Draw(Image.new("RGBA", (8, 8))).textbbox((0, 0), "%", font=f_pct)
-        pw = pb[2] - pb[0]
-        items.append(((cx - pw / 2, cy + 11 * SCALE), "%", f_pct, muted))
+        # 单数字略放大，锚点居中对齐圆心
+        f_num = _font(int(34 * SCALE), bold=True)
+        items.append(((cx, cy), num, f_num, text_c, "mm"))
     else:
-        f_num = _font(int(28 * SCALE), bold=True)
-        nb = ImageDraw.Draw(Image.new("RGBA", (8, 8))).textbbox((0, 0), "!", font=f_num)
-        nw, nh = nb[2] - nb[0], nb[3] - nb[1]
-        items.append(((cx - nw / 2, cy - nh / 2), "!", f_num, _hex(theme["red"])))
+        f_num = _font(int(34 * SCALE), bold=True)
+        items.append(((cx, cy), "!", f_num, _hex(theme["red"]), "mm"))
 
     text_layer = _text_layer_dual((s, s), items, shadow_radius=1.35 * SCALE)
     composed = Image.alpha_composite(base, text_layer)
@@ -696,6 +709,12 @@ class AIUsageDeskApp:
         self._active = ui.get("last_provider") or "cursor"
         if self._active not in PROVIDER_ORDER:
             self._active = "cursor"
+        self._account_id = str(ui.get("last_account_id") or self._active)
+        pid, _ = parse_account_id(self._account_id)
+        if pid in PROVIDER_ORDER:
+            self._active = pid
+        else:
+            self._account_id = self._active
         self._cached: dict[str, ProviderResult] = {}
         self._used = 0.0
         self._ok = True
@@ -725,7 +744,8 @@ class AIUsageDeskApp:
         self._menu_xy = (0, 0)
         self._menu = Menu(self.root, tearoff=0)
         self._menu.add_command(label="刷新", command=lambda: self.refresh(force=True))
-        self._menu.add_command(label="切换客户端", command=self._cycle)
+        self._client_menu = Menu(self._menu, tearoff=0)
+        self._menu.add_cascade(label="切换客户端", menu=self._client_menu)
         self._menu.add_separator()
         theme_menu = Menu(self._menu, tearoff=0)
         for tid, label in THEME_LABELS.items():
@@ -736,17 +756,41 @@ class AIUsageDeskApp:
         self._menu.add_command(label="置顶：关", command=self._toggle_pin)
         self._menu.add_separator()
         self._menu.add_command(label="关闭", command=self._quit)
+        self._rebuild_client_menu()
         self._sync_menu_labels()
+
+    def _rebuild_client_menu(self) -> None:
+        """切换客户端：列出本机已保存凭据，点选具体客户端/账户。"""
+        if not hasattr(self, "_client_menu"):
+            return
+        self._client_menu.delete(0, "end")
+        accounts = list_saved_accounts()
+        if not accounts:
+            for pid in PROVIDER_ORDER:
+                mark = "✓ " if pid == self._active else "    "
+                self._client_menu.add_command(
+                    label=f"{mark}{DISPLAY.get(pid, pid)}",
+                    command=lambda p=pid: self._set_active(p),
+                )
+            return
+        for acc in accounts:
+            mark = "✓ " if acc.account_id == self._account_id else "    "
+            self._client_menu.add_command(
+                label=f"{mark}{acc.label}",
+                command=lambda a=acc.account_id: self._set_account(a),
+            )
 
     def _sync_menu_labels(self) -> None:
         """开关/颜色变更后立刻刷新菜单文案。"""
         if not hasattr(self, "_menu"):
             return
         theme_name = THEME_LABELS.get(self._theme_id, self._theme_id)
+        # 0刷新 1切换客户端 2分隔 3颜色 4分隔 5跟随 6置顶 7分隔 8关闭
         self._menu.entryconfig(3, label=f"颜色（当前：{theme_name}）")
         self._menu.entryconfig(5, label="跟随前台：开" if self._follow else "跟随前台：关")
         pinned = bool(self.root.attributes("-topmost"))
         self._menu.entryconfig(6, label="置顶：开" if pinned else "置顶：关")
+        self._rebuild_client_menu()
 
     def _reopen_menu(self) -> None:
         """点完开关后立刻再弹出，直接看到开/关。"""
@@ -833,24 +877,49 @@ class AIUsageDeskApp:
         self._sync_menu_labels()
         self._reopen_menu()
 
+    def _default_account_for(self, provider_id: str) -> str:
+        accounts = [a for a in list_saved_accounts() if a.provider_id == provider_id]
+        if not accounts:
+            return provider_id
+        for a in accounts:
+            if a.is_active:
+                return a.account_id
+        return accounts[0].account_id
+
     def _cycle(self) -> None:
+        # 左键仍按客户端轮换，不用邮箱当标题
         idx = PROVIDER_ORDER.index(self._active)
         self._set_active(PROVIDER_ORDER[(idx + 1) % len(PROVIDER_ORDER)])
 
-    def _set_active(self, provider_id: str) -> None:
-        if provider_id not in PROVIDER_ORDER or provider_id == self._active:
+    def _set_account(self, account_id: str) -> None:
+        pid, _ = parse_account_id(account_id)
+        if pid not in PROVIDER_ORDER:
             return
-        self._active = provider_id
-        self.config["ui"]["last_provider"] = provider_id
+        if account_id == self._account_id and pid == self._active:
+            self.refresh(force=True)
+            return
+        self._account_id = account_id
+        self._active = pid
+        self.config["ui"]["last_provider"] = pid
+        self.config["ui"]["last_account_id"] = account_id
         save_config(self.config)
-        cached = self._cached.get(provider_id)
+        cached = self._cached.get(account_id)
         if cached:
             self._apply(cached)
         else:
-            self._name = DISPLAY.get(provider_id, PROVIDER_LABELS.get(provider_id, provider_id))
+            self._name = DISPLAY.get(pid, PROVIDER_LABELS.get(pid, pid))
             self._reset = "读取中…"
             self._paint()
         self.refresh(force=True)
+
+    def _set_active(self, provider_id: str) -> None:
+        if provider_id not in PROVIDER_ORDER:
+            return
+        account_id = self._default_account_for(provider_id)
+        if provider_id == self._active and account_id == self._account_id:
+            self.refresh(force=True)
+            return
+        self._set_account(account_id)
 
     def _toggle_follow(self) -> None:
         self._follow = not self._follow
@@ -882,17 +951,18 @@ class AIUsageDeskApp:
             return
         self._is_refreshing = True
         pid = self._active
+        account_id = self._account_id
 
         def worker() -> None:
-            result = fetch_one(pid)
-            self.root.after(0, lambda: self._on_done(pid, result))
+            result = fetch_one(pid, account_id=account_id)
+            self.root.after(0, lambda: self._on_done(account_id, result))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_done(self, provider_id: str, result: ProviderResult) -> None:
+    def _on_done(self, account_id: str, result: ProviderResult) -> None:
         self._is_refreshing = False
-        self._cached[provider_id] = result
-        if provider_id == self._active:
+        self._cached[account_id] = result
+        if account_id == self._account_id:
             self._apply(result)
         interval = int(self.config["ui"].get("refresh_interval_sec", 120))
         if self._refresh_job:
@@ -900,6 +970,7 @@ class AIUsageDeskApp:
         self._refresh_job = self.root.after(interval * 1000, lambda: self.refresh(force=True))
 
     def _apply(self, result: ProviderResult) -> None:
+        # 悬浮窗只显示客户端名，不显示用户名
         self._name = DISPLAY.get(result.provider_id, result.name or result.provider_id)
         self._reset = _short_reset(result.reset_text) if result.ok else "读取失败"
         self._used = result.used_percent if result.ok else 0.0
@@ -910,6 +981,7 @@ class AIUsageDeskApp:
         self.config["ui"]["window_x"] = self.root.winfo_x()
         self.config["ui"]["window_y"] = self.root.winfo_y()
         self.config["ui"]["last_provider"] = self._active
+        self.config["ui"]["last_account_id"] = self._account_id
         self.config["ui"]["follow_foreground"] = self._follow
         self.config["ui"]["opacity"] = 1.0
         self.config["ui"]["always_on_top"] = bool(self.root.attributes("-topmost"))
