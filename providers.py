@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 
-USER_AGENT = "AI-Usage-Desk/1.1 (Local-Only)"
+USER_AGENT = "AI-Usage-Desk/1.2 (Local-Only)"
 CURSOR_CLIENT_ID = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
 CURSOR_USAGE_URL = (
     "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage"
@@ -49,6 +49,8 @@ class ProviderResult:
     status: str = "ok"  # ok | warn | error
     summary: str = ""
     used_percent: float = 0.0
+    # 圆环数字；None 时用 used_percent。Antigravity 填剩余%以对齐官方
+    ring_percent: float | None = None
     reset_text: str = ""
     lines: list[QuotaLine] = field(default_factory=list)
     updated_at: str = ""
@@ -565,6 +567,26 @@ def fetch_grok_bot(account_key: str | None = None) -> ProviderResult:
 # ─── Antigravity ──────────────────────────────────────────
 
 
+def _hub_alive(hub: dict[str, Any]) -> bool:
+    """探测 Language Server 是否真能应答，避免旧 hub 导致一直读到过期配额。"""
+    try:
+        _antigravity_ls_post(
+            hub,
+            "GetUserStatus",
+            {
+                "metadata": {
+                    "ideName": "antigravity",
+                    "extensionName": "antigravity",
+                    "ideVersion": str(hub.get("lsVersion") or "unknown"),
+                    "locale": "zh-CN",
+                }
+            },
+        )
+        return True
+    except Exception:
+        return False
+
+
 def _find_antigravity_hub() -> dict[str, Any]:
     daemon = Path.home() / ".gemini" / "antigravity" / "daemon"
     if not daemon.exists():
@@ -579,12 +601,10 @@ def _find_antigravity_hub() -> dict[str, Any]:
             hub = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(hub, dict) or not hub.get("csrfToken"):
                 continue
-            # 验证端口仍可用
-            https_port = hub.get("httpsPort")
-            http_port = hub.get("httpPort")
-            if not https_port and not http_port:
+            if not hub.get("httpsPort") and not hub.get("httpPort"):
                 continue
-            return hub
+            if _hub_alive(hub):
+                return hub
         except Exception as e:
             last_err = e
             continue
@@ -727,9 +747,14 @@ def fetch_antigravity() -> ProviderResult:
         if len(lines) < 2:
             raise RuntimeError("未同时拿到 5 小时与周限额")
 
-        # 主进度取更紧的一档
+        # 主进度取更紧的一档（剩余更少）；圆环仍显示已用%
         primary = min(lines, key=lambda x: x.remaining_percent if x.remaining_percent is not None else 999)
         used_pct = float(primary.used_percent or 0)
+        remain_pct = float(
+            primary.remaining_percent
+            if primary.remaining_percent is not None
+            else max(0.0, 100.0 - used_pct)
+        )
         reset_text = primary.reset_text
         status = "ok"
         if used_pct >= 85:
@@ -737,7 +762,7 @@ def fetch_antigravity() -> ProviderResult:
         if used_pct >= 99:
             status = "warn"
 
-        summary = f"{group_name} · 最紧 {primary.label} 已用 {used_pct:.0f}%"
+        summary = f"{group_name} · {primary.label} 已用 {used_pct:.0f}%（剩余 {remain_pct:.0f}%）"
         return ProviderResult(
             provider_id="antigravity",
             name=name,
@@ -745,6 +770,7 @@ def fetch_antigravity() -> ProviderResult:
             plan=str(plan),
             summary=summary,
             used_percent=used_pct,
+            ring_percent=used_pct,
             reset_text=reset_text,
             lines=lines,
             status=status,

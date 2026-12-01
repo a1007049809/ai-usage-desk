@@ -565,13 +565,24 @@ def _push_layered(hwnd: int, img: Image.Image, x: int, y: int) -> None:
     user32.ReleaseDC(0, hdc_screen)
 
 
-def render_magsafe_ring(size: int, used: float, ok: bool, theme: dict[str, str]) -> Image.Image:
-    """MagSafe 环：圆环遮罩真 alpha，进度贴合环带；字无白边。"""
+def render_magsafe_ring(
+    size: int,
+    used: float,
+    ok: bool,
+    theme: dict[str, str],
+    *,
+    pressure: float | None = None,
+) -> Image.Image:
+    """MagSafe 环：圆环遮罩真 alpha，进度贴合环带；字无白边。
+
+    used: 圆环填充与中心数字（Cursor/Grok=已用；Antigravity=剩余）
+    pressure: 颜色告警用的实际已用%；默认等于 used
+    """
     s = size * SCALE
     cx = cy = s / 2
     pad = int(8 * SCALE)
 
-    accent_hex = _ring_color(theme, used, ok)
+    accent_hex = _ring_color(theme, pressure if pressure is not None else used, ok)
     accent = _hex(accent_hex)
     glow = _hex(theme["glow"] if ok and used < 70 else accent_hex)
     track = _mix(accent, (110, 114, 122), 0.52)
@@ -661,8 +672,9 @@ def compose_widget(
     ok: bool,
     name: str,
     reset: str,
+    pressure: float | None = None,
 ) -> Image.Image:
-    ring = render_magsafe_ring(RING, used, ok, theme)
+    ring = render_magsafe_ring(RING, used, ok, theme, pressure=pressure)
     cap = render_caption(name, reset, theme)
     w = max(RING + 12, cap.size[0] + 16)
     h = RING + cap.size[1] + 14
@@ -717,12 +729,14 @@ class AIUsageDeskApp:
             self._account_id = self._active
         self._cached: dict[str, ProviderResult] = {}
         self._used = 0.0
+        self._pressure = 0.0
         self._ok = True
         self._name = DISPLAY.get(self._active, "—")
         self._reset = "读取中…"
         self._frame_w = RING + 12
         self._frame_h = RING + 40
         self._hwnd = 0
+        self._refresh_seq = 0
 
         self.root.bind("<ButtonPress-1>", self._on_press)
         self.root.bind("<B1-Motion>", self._on_drag)
@@ -812,6 +826,7 @@ class AIUsageDeskApp:
             ok=self._ok,
             name=self._name,
             reset=self._reset,
+            pressure=self._pressure,
         )
         self._frame_w, self._frame_h = frame.size
         x = self.root.winfo_x()
@@ -903,13 +918,11 @@ class AIUsageDeskApp:
         self.config["ui"]["last_provider"] = pid
         self.config["ui"]["last_account_id"] = account_id
         save_config(self.config)
-        cached = self._cached.get(account_id)
-        if cached:
-            self._apply(cached)
-        else:
-            self._name = DISPLAY.get(pid, PROVIDER_LABELS.get(pid, pid))
-            self._reset = "读取中…"
-            self._paint()
+        # 切换时立刻清缓存，强制拉最新，避免重置后仍显示旧额度
+        self._cached.pop(account_id, None)
+        self._name = DISPLAY.get(pid, PROVIDER_LABELS.get(pid, pid))
+        self._reset = "读取中…"
+        self._paint()
         self.refresh(force=True)
 
     def _set_active(self, provider_id: str) -> None:
@@ -947,24 +960,45 @@ class AIUsageDeskApp:
         self._focus_job = self.root.after(1200, self._poll_focus)
 
     def refresh(self, force: bool = False) -> None:
-        if self._is_refreshing:
+        # force 时允许打断排队感：仍跑新请求，用序号丢弃过期回调
+        if self._is_refreshing and not force:
             return
         self._is_refreshing = True
+        if force:
+            self._cached.pop(self._account_id, None)
         pid = self._active
         account_id = self._account_id
+        self._refresh_seq += 1
+        seq = self._refresh_seq
 
         def worker() -> None:
-            result = fetch_one(pid, account_id=account_id)
-            self.root.after(0, lambda: self._on_done(account_id, result))
+            try:
+                result = fetch_one(pid, account_id=account_id)
+            except Exception as e:
+                result = ProviderResult(
+                    provider_id=pid,
+                    name=DISPLAY.get(pid, pid),
+                    ok=False,
+                    status="error",
+                    summary=str(e)[:80],
+                    error=str(e),
+                )
+            self.root.after(0, lambda: self._on_done(account_id, result, seq))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_done(self, account_id: str, result: ProviderResult) -> None:
+    def _on_done(self, account_id: str, result: ProviderResult, seq: int) -> None:
+        if seq != self._refresh_seq:
+            return
         self._is_refreshing = False
         self._cached[account_id] = result
         if account_id == self._account_id:
             self._apply(result)
-        interval = int(self.config["ui"].get("refresh_interval_sec", 120))
+        # Antigravity 配额变化快，默认 60 秒；其它 120 秒
+        default_iv = 60 if self._active == "antigravity" else 120
+        interval = int(self.config["ui"].get("refresh_interval_sec", default_iv))
+        if self._active == "antigravity":
+            interval = min(interval, 60)
         if self._refresh_job:
             self.root.after_cancel(self._refresh_job)
         self._refresh_job = self.root.after(interval * 1000, lambda: self.refresh(force=True))
@@ -973,7 +1007,13 @@ class AIUsageDeskApp:
         # 悬浮窗只显示客户端名，不显示用户名
         self._name = DISPLAY.get(result.provider_id, result.name or result.provider_id)
         self._reset = _short_reset(result.reset_text) if result.ok else "读取失败"
-        self._used = result.used_percent if result.ok else 0.0
+        if result.ok:
+            ring = result.ring_percent if result.ring_percent is not None else result.used_percent
+            self._used = float(ring)
+            self._pressure = float(result.used_percent)
+        else:
+            self._used = 0.0
+            self._pressure = 0.0
         self._ok = result.ok
         self._paint()
 
